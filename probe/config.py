@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Union, Literal
+from typing import Dict, List, Optional, Union, Literal
 
 from utils.probe_loader import LOCAL_PROBES_DIR
 from utils.model_utils import get_num_layers
@@ -15,6 +15,9 @@ class ProbeConfig:
 
     model_name: str = "meta-llama/Meta-Llama-3.1-8B-Instruct"
     layer: Optional[int] = None  # Which layer to attach the probe to
+    layers: Optional[List[int]] = None  # Multiple layers for multi-layer probe
+    use_multi_layer: bool = False  # Enable MultiLayerProbeHead aggregation
+    fusion_type: Literal["weighted_sum", "gated"] = "weighted_sum"
      # LoRA configuration
     lora_layers: Optional[Union[List[int], str]] = "all"  # Which layers to apply LoRA to
     lora_r: int = 16  # LoRA rank
@@ -26,10 +29,14 @@ class ProbeConfig:
     probe_path: Optional[Path] = None  # Local path for disk loading
     hf_repo_id: Optional[str] = "andyrdt/hallucination-probes"  # HuggingFace repository ID
     threshold: float = 0.5  # Classification threshold
+    signal_weights: Dict[str, float] = field(default_factory=lambda: {"probe": 0.55, "entropy": 0.25, "attention": 0.20})
+    enable_attention_dispersion: bool = True
+    scoring_mode: str = "ensemble"  # "ensemble", "probe_only", or "entropy_only"
 
     def __post_init__(self):
         # Validate configuration.
-        self.probe_path = LOCAL_PROBES_DIR / self.probe_id
+        if self.probe_path is None:
+            self.probe_path = LOCAL_PROBES_DIR / self.probe_id
 
         if self.load_from == "hf" and not self.hf_repo_id:
             raise ValueError("hf_repo_id must be specified when load_from='hf'")
@@ -37,7 +44,9 @@ class ProbeConfig:
         if self.load_from in ['disk'] and not self.probe_path.exists():
             raise ValueError(f"Probe with ID {self.probe_id} not found in disk at path {self.probe_path}")
 
-        if self.layer is None:
+        if self.layers is not None:
+            self.use_multi_layer = True
+        elif self.layer is None:
             # default to hooking the value head at the last layer of the underlying LM
             self.layer = get_num_layers(self.model_name) - 1
 
@@ -151,7 +160,8 @@ class EvaluationConfig:
             self.probe_config = ProbeConfig(**self.probe_config)
         self.dataset_configs = [
             TokenizedProbingDatasetConfig(**dataset_config)
-         for dataset_config in self.datasets
+            for dataset_config in self.datasets
         ]
+        self.eval_dataset_configs = self.dataset_configs
         if self.output_dir is None:
             self.output_dir = self.probe_config.probe_path / "evaluation_results"
